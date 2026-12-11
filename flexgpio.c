@@ -39,6 +39,17 @@
 #define FLEXGPIO_ADDRESS (0x48)
 #endif
 
+// FLEXGPIO_RAM_LOAD: the expander MCU runs the FlexGPIO bootloader and the FlexGPIO firmware (flexgpio_fw.c)
+// is loaded into its RAM over I2C at startup, and again after an expander reset.
+#ifndef FLEXGPIO_RAM_LOAD
+#define FLEXGPIO_RAM_LOAD 0
+#endif
+
+// Interval for a background read that detects an expander reset when no input changes, 0 to disable.
+#ifndef FLEXGPIO_HEALTH_CHECK_MS
+#define FLEXGPIO_HEALTH_CHECK_MS 500
+#endif
+
 //TODO: consider if the below is redundant with board map and could be simplified
 
 static const uint8_t flexgpio_in_map[] = {
@@ -110,6 +121,22 @@ static uint32_t last_out = 0;
 static uint16_t probe_irq_mask = 0;
 static uint16_t mcu_irq_mask = 0;
 
+// Expander state tracking, used to detect that the expander has been reset (lost its configuration).
+static struct {
+    bool configured;        // Masks below have been sent to the expander.
+    bool lost;              // Expander reset or not responding, recovered on the next soft reset.
+    bool busy;              // Firmware load or recovery in progress, no other I2C traffic.
+    uint16_t mcu_irq_mask;  // Masks last sent to the expander.
+    uint16_t probe_irq_mask;
+} expander = {};
+
+// I2C failure or expander reset: raise the alarm, the expander is restored on the next soft reset.
+static void expander_lost (void)
+{
+    expander.lost = true;
+    system_raise_alarm(Alarm_ExpanderException);
+}
+
 static void flexgpio_config (void *data);
 static bool flexgpio_config_sync (void);
 
@@ -137,9 +164,9 @@ static void digital_out_ll (xbar_t *output, float value)
         cmd[2] = (last_out >> 16) & 0xFF; // Third byte
         cmd[3] = (last_out >> 24) & 0xFF; // Most significant byte
 
-        if(!i2c_send(FLEXGPIO_ADDRESS, cmd, 4, true)){
-            system_raise_alarm(Alarm_ExpanderException);
-        }
+        // While the expander is lost or being reloaded the new state is sent with the configuration on recovery.
+        if(!(expander.lost || expander.busy) && !i2c_send(FLEXGPIO_ADDRESS, cmd, 4, true))
+            expander_lost();
     }
 }
 
@@ -357,11 +384,20 @@ static inline uint32_t get_u32 (const uint8_t *buf)
 static bool read_packet (uint8_t *buf, size_t len)
 {
     if(!i2c_receive(FLEXGPIO_ADDRESS, buf, len, true)) {
-        system_raise_alarm(Alarm_ExpanderException);
+        expander_lost();
         return false;
     }
 
     return true;
+}
+
+// The expander echoes the masks it uses in bytes 4 - 7 of the input packet, with probe pins removed from the MCU mask.
+// After a reset the expander (or its bootloader) returns zeros, so a mismatch means the configuration was lost.
+static inline bool masks_match (const uint8_t *buf)
+{
+    uint16_t mcu_mask = buf[4] | (buf[5] << 8), probe_mask = buf[6] | (buf[7] << 8);
+
+    return probe_mask == expander.probe_irq_mask && mcu_mask == (uint16_t)(expander.mcu_irq_mask & ~expander.probe_irq_mask);
 }
 
 // Update the cached input states from the expander pin word and fire registered callbacks.
@@ -409,16 +445,23 @@ static void process_inputs (uint32_t pins)
 }
 
 // Synchronous read of all expander inputs, updates the cached input states.
-// Foreground context only. Returns false (and raises Alarm_ExpanderException) on I2C failure.
+// Foreground context only. Returns false (and raises Alarm_ExpanderException) on I2C failure or if the
+// expander has been reset.
 bool flexgpio_read_inputs (void)
 {
-    bool ok;
-    uint8_t buf[4];
+    uint8_t buf[8];
 
-    if((ok = read_packet(buf, sizeof(buf))))
-        process_inputs(get_u32(buf));
+    if(expander.lost || expander.busy || !read_packet(buf, sizeof(buf)))
+        return false;
 
-    return ok;
+    if(expander.configured && !masks_match(buf)) {
+        expander_lost();
+        return false;
+    }
+
+    process_inputs(get_u32(buf));
+
+    return true;
 }
 
 static void i2c_get_inputs (void *data)
@@ -462,11 +505,18 @@ static bool send_config (void)
     cmd[6] = probe_irq_mask & 0xFF;         // Least significant byte
     cmd[7] = (probe_irq_mask >> 8) & 0xFF;  // Most significant byte
 
+    if(expander.lost || expander.busy)
+        return false;
+
     // send configuration info
     if(!i2c_send(FLEXGPIO_ADDRESS, cmd, 8, true)) {
-        system_raise_alarm(Alarm_ExpanderException);
+        expander_lost();
         return false;
     }
+
+    expander.mcu_irq_mask = mcu_irq_mask;
+    expander.probe_irq_mask = probe_irq_mask;
+    expander.configured = true;
 
     return true;
 }
@@ -479,7 +529,6 @@ static void flexgpio_config (void *data)
 }
 
 // Send the configuration and wait until the expander reports that it has applied the IRQ masks.
-// The expander echoes the masks it uses in bytes 4 - 7 of the input packet, with probe pins removed from the MCU mask.
 static bool flexgpio_config_sync (void)
 {
     uint8_t buf[8];
@@ -492,26 +541,182 @@ static bool flexgpio_config_sync (void)
         if(!read_packet(buf, sizeof(buf)))
             return false;
 
-        process_inputs(get_u32(buf));
-
-        uint16_t mcu_mask = buf[4] | (buf[5] << 8), probe_mask = buf[6] | (buf[7] << 8);
-
-        if(probe_mask == probe_irq_mask && mcu_mask == (uint16_t)(mcu_irq_mask & ~probe_irq_mask))
+        if(masks_match(buf)) {
+            process_inputs(get_u32(buf));
             return true;
+        }
 
         hal.delay_ms(1, NULL);
 
     } while(--retries);
 
-    system_raise_alarm(Alarm_ExpanderException);
+    expander_lost();
 
     return false;
 }
 
+#if FLEXGPIO_RAM_LOAD
+
+// Loader for the FlexGPIO bootloader (picoboot3 based), which answers at the same I2C address as the firmware.
+// Every expander reset (power-on, brownout, watchdog) ends in the bootloader, with the expander outputs floating,
+// until the firmware is loaded again.
+
+#define FLEXGPIO_RAM_BASE   0x20002000UL    // Load and entry address of the firmware RAM image.
+#define FLEXGPIO_LOAD_CHUNK 256             // LOAD_RAM payload size, the bootloader accepts up to 4 KB.
+#define FLEXGPIO_BL_RETRIES 20              // ACTIVATE retries, 10 ms apart, after requesting a reboot into the bootloader.
+
+#define BL_CMD_ACTIVATE     0xA5
+#define BL_CMD_LOAD_RAM     0x45
+#define BL_CMD_EXEC_RAM     0x46
+
+extern const uint8_t flexgpio_fw[];
+extern const uint32_t flexgpio_fw_size;
+
+static inline void put_u32 (uint8_t *buf, uint32_t value)
+{
+    buf[0] = value & 0xFF;
+    buf[1] = (value >> 8) & 0xFF;
+    buf[2] = (value >> 16) & 0xFF;
+    buf[3] = (value >> 24) & 0xFF;
+}
+
+static bool bl_activate (void)
+{
+    static const uint8_t pbt3[4] = { 'p', 'b', 't', '3' };
+
+    uint8_t cmd = BL_CMD_ACTIVATE, resp[4];
+
+    return i2c_send(FLEXGPIO_ADDRESS, &cmd, 1, true) &&
+            i2c_receive(FLEXGPIO_ADDRESS, resp, sizeof(resp), true) &&
+             !memcmp(resp, pbt3, sizeof(pbt3));
+}
+
+static bool bl_enter (void)
+{
+    if(bl_activate())
+        return true;
+
+    // The firmware is running: 8 bytes of 0xFF makes it reboot into the bootloader.
+    uint8_t magic[8];
+    uint_fast8_t retries = FLEXGPIO_BL_RETRIES;
+
+    memset(magic, 0xFF, sizeof(magic));
+    i2c_send(FLEXGPIO_ADDRESS, magic, sizeof(magic), true);
+
+    do {
+        hal.delay_ms(10, NULL);
+        if(bl_activate())
+            return true;
+    } while(--retries);
+
+    return false;
+}
+
+static bool bl_load_ram (void)
+{
+    uint8_t buf[7 + FLEXGPIO_LOAD_CHUNK], ready;
+    uint32_t offset = 0;
+    uint16_t len;
+
+    while(offset < flexgpio_fw_size) {
+
+        len = (uint16_t)min(FLEXGPIO_LOAD_CHUNK, flexgpio_fw_size - offset);
+
+        buf[0] = BL_CMD_LOAD_RAM;
+        put_u32(&buf[1], FLEXGPIO_RAM_BASE + offset);
+        buf[5] = len & 0xFF;
+        buf[6] = (len >> 8) & 0xFF;
+        memcpy(&buf[7], &flexgpio_fw[offset], len);
+
+        if(!(i2c_send(FLEXGPIO_ADDRESS, buf, 7 + len, true) &&
+              i2c_receive(FLEXGPIO_ADDRESS, &ready, 1, true) && ready == 1))
+            return false;
+
+        offset += len;
+    }
+
+    return true;
+}
+
+static bool bl_exec_ram (void)
+{
+    uint8_t cmd[5];
+
+    cmd[0] = BL_CMD_EXEC_RAM;
+    put_u32(&cmd[1], FLEXGPIO_RAM_BASE);
+
+    if(!i2c_send(FLEXGPIO_ADDRESS, cmd, sizeof(cmd), true))
+        return false;
+
+    // The bootloader still ACKs until it jumps to the firmware, so wait before checking for the firmware.
+    // The firmware is verified by the configuration read back that follows.
+    uint_fast8_t retries = 10;
+
+    do {
+        hal.delay_ms(10, NULL);
+    } while(!i2c_probe(FLEXGPIO_ADDRESS) && --retries);
+
+    return retries != 0;
+}
+
+// Load the firmware into the expander RAM and start it. Blocking, foreground context only.
+static bool flexgpio_load (void)
+{
+    bool ok;
+
+    expander.busy = true;
+    expander.configured = false;
+
+    ok = bl_enter() && bl_load_ram() && bl_exec_ram();
+
+    expander.busy = false;
+
+    return ok;
+}
+
+#endif // FLEXGPIO_RAM_LOAD
+
+// Run after a soft reset when the expander has been reset or stopped responding:
+// reload the firmware if applicable and restore outputs and IRQ masks.
+static void flexgpio_recover (void *data)
+{
+    bool ok = true;
+
+    expander.lost = false;
+
+#if FLEXGPIO_RAM_LOAD
+    ok = flexgpio_load();
+#endif
+
+    if(!(ok && flexgpio_config_sync())) {
+        expander.lost = true;
+        // Raise the alarm again so that it blocks until the next reset, the soft reset has unlocked it.
+        if(sys.alarm == Alarm_ExpanderException)
+            sys.alarm = Alarm_None;
+        system_raise_alarm(Alarm_ExpanderException);
+        report_message("FlexGPIO: expander recovery failed", Message_Warning);
+    } else
+        report_message("FlexGPIO: expander restored", Message_Info);
+}
+
+#if FLEXGPIO_HEALTH_CHECK_MS
+
+static void health_check (void *data)
+{
+    if(!expander.lost)
+        flexgpio_read_inputs();
+
+    task_add_delayed(health_check, NULL, FLEXGPIO_HEALTH_CHECK_MS);
+}
+
+#endif
+
 static void driverReset (void)
 {
-    // todo: deterministic pin states (what happens if there was disconnect?)
     driver_reset();
+
+    if(expander.lost)
+        task_run_on_reset(flexgpio_recover, NULL);
 }
 
 static void onEnumeratePins (bool low_level, pin_info_ptr pin_info, void *data)
@@ -548,7 +753,7 @@ static void onReportOptions (bool newopt)
     on_report_options(newopt);
 
     if(!newopt)
-        report_plugin("FLEXGPIO", "0.05");
+        report_plugin("FLEXGPIO", "0.06");
 }
 
 void flexgpio_init (void)
@@ -581,7 +786,20 @@ void flexgpio_init (void)
 
     #endif // FLEXGPIO_IRQ_PIN
 
-    if(i2c_start().ok && i2c_probe(FLEXGPIO_ADDRESS)) {
+    bool ok = i2c_start().ok;
+
+#if FLEXGPIO_RAM_LOAD
+    if(ok && !flexgpio_load()) {
+        if((ok = i2c_probe(FLEXGPIO_ADDRESS)))
+            task_run_on_startup(report_warning, "FlexGPIO: bootloader not found, using resident expander firmware!");
+        else {
+            task_run_on_startup(report_warning, "FlexGPIO: failed to load expander firmware!");
+            task_run_on_startup(task_raise_alarm, (void *)Alarm_ExpanderException);
+        }
+    }
+#endif
+
+    if(ok && i2c_probe(FLEXGPIO_ADDRESS)) {
 
         driver_reset = hal.driver_reset;
         hal.driver_reset = driverReset;
@@ -629,6 +847,10 @@ void flexgpio_init (void)
         hal.enumerate_pins = onEnumeratePins;
 
         task_run_on_startup(flexgpio_config, NULL);
+
+#if FLEXGPIO_HEALTH_CHECK_MS
+        task_add_delayed(health_check, NULL, FLEXGPIO_HEALTH_CHECK_MS);
+#endif
     }
 }
 
