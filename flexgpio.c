@@ -662,6 +662,25 @@ static bool bl_exec_ram (void)
     return retries != 0;
 }
 
+// Optional board hook: switch the I2C bus to a faster clock for the firmware transfer (fast = true)
+// and back to the normal clock (fast = false). Override in the board code, the default does nothing.
+__attribute__((weak)) void flexgpio_i2c_fast_mode (bool fast)
+{
+}
+
+// Transfer the image at the board's fast clock, and retry at the normal clock if that fails.
+// The fast clock is only used here since this loop runs no other tasks (no other bus traffic, e.g. EEPROM).
+static bool bl_load_ram_fast (void)
+{
+    bool ok;
+
+    flexgpio_i2c_fast_mode(true);
+    ok = bl_load_ram();
+    flexgpio_i2c_fast_mode(false);
+
+    return ok || bl_load_ram();
+}
+
 // Load the firmware into the expander RAM and start it. Blocking, foreground context only.
 static bool flexgpio_load (void)
 {
@@ -670,7 +689,7 @@ static bool flexgpio_load (void)
     expander.busy = true;
     expander.configured = false;
 
-    ok = bl_enter() && bl_load_ram() && bl_exec_ram();
+    ok = bl_enter() && bl_load_ram_fast() && bl_exec_ram();
 
     expander.busy = false;
 
