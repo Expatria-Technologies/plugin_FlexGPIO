@@ -429,15 +429,10 @@ static void i2c_get_inputs (void *data)
 }
 
 // Queue an input read unless one is already pending, coalescing bursts of IRQs into a single read.
-ISR_CODE static void ISR_FUNC(queue_inputs_read)(void)
+ISR_CODE static void ISR_FUNC(flexgpio_response)(uint8_t port, bool state)
 {
     if(!read_queued)
         read_queued = task_add_immediate(i2c_get_inputs, NULL);
-}
-
-ISR_CODE static void ISR_FUNC(flexgpio_response)(uint8_t port, bool state)
-{
-    queue_inputs_read();
 }
 
 static void get_aux_out_max (xbar_t *pin, void *fn)
@@ -480,7 +475,7 @@ static void flexgpio_config (void *data)
 {
     // update input states
     if(send_config())
-        queue_inputs_read();
+        i2c_get_inputs(NULL); // already in task context, read directly
 }
 
 // Send the configuration and wait until the expander reports that it has applied the IRQ masks.
