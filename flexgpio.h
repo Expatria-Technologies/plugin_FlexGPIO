@@ -26,6 +26,9 @@
 #ifndef _FLEXGPIO_H_
 #define _FLEXGPIO_H_
 
+#include <stdbool.h>
+
 void flexgpio_init (void);
+bool flexgpio_read_inputs (void);
 
 #endif

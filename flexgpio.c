@@ -111,6 +111,7 @@ static uint16_t probe_irq_mask = 0;
 static uint16_t mcu_irq_mask = 0;
 
 static void flexgpio_config (void *data);
+static bool flexgpio_config_sync (void);
 
 static void digital_out_ll (xbar_t *output, float value)
 {
@@ -269,6 +270,7 @@ static int32_t wait_on_input (uint8_t port, wait_mode_t wait_mode, float timeout
 static bool register_interrupt_handler (uint8_t port, uint8_t user_port, pin_irq_mode_t irq_mode, ioport_interrupt_callback_ptr interrupt_callback)
 {
     bool ok;
+    uint16_t prev_probe_irq_mask = probe_irq_mask;
 
     if((ok = port < digital.in.n_ports && aux_in[port].cap.irq_mode != IRQ_Mode_None)) {
 
@@ -290,7 +292,13 @@ static bool register_interrupt_handler (uint8_t port, uint8_t user_port, pin_irq
         }
     }
 
-    task_add_immediate(flexgpio_config, NULL); //OKAY TO CALL THIS ALWAYS?
+    // A probe mask change must reach the expander before the caller goes on to read the probe line,
+    // so it is sent synchronously and verified. Other changes can be deferred.
+    if(probe_irq_mask != prev_probe_irq_mask) {
+        if(!flexgpio_config_sync())
+            ok = false;
+    } else
+        task_add_immediate(flexgpio_config, NULL);
 
     return ok;
 }
@@ -339,19 +347,26 @@ static xbar_t *get_pin_info (io_port_direction_t dir, uint8_t port)
     return info;
 }
 
-static void i2c_get_inputs (void *data)
+static volatile bool read_queued = false;
+
+static inline uint32_t get_u32 (const uint8_t *buf)
 {
-    uint32_t pins;
+    return ((uint32_t)buf[3] << 24) | ((uint32_t)buf[2] << 16) | ((uint32_t)buf[1] << 8) | (uint32_t)buf[0];
+}
 
-    uint8_t cmd[4] = {0}; // Use 4 bytes to match 32-bit uint32_t
-   
-    if (!i2c_receive(FLEXGPIO_ADDRESS, cmd, 4, true)){
+static bool read_packet (uint8_t *buf, size_t len)
+{
+    if(!i2c_receive(FLEXGPIO_ADDRESS, buf, len, true)) {
         system_raise_alarm(Alarm_ExpanderException);
-        return;
+        return false;
     }
-    // Convert received bytes to 32-bit value
-    pins = ((uint32_t)cmd[3] << 24) | ((uint32_t)cmd[2] << 16) | ((uint32_t)cmd[1] << 8) | (uint32_t)cmd[0];
 
+    return true;
+}
+
+// Update the cached input states from the expander pin word and fire registered callbacks.
+static void process_inputs (uint32_t pins)
+{
     for (uint_fast8_t idx = 0; idx < digital.in.n_ports; idx ++) {
 
         xbar_t *input = &aux_in[idx];
@@ -393,9 +408,36 @@ static void i2c_get_inputs (void *data)
     }
 }
 
+// Synchronous read of all expander inputs, updates the cached input states.
+// Foreground context only. Returns false (and raises Alarm_ExpanderException) on I2C failure.
+bool flexgpio_read_inputs (void)
+{
+    bool ok;
+    uint8_t buf[4];
+
+    if((ok = read_packet(buf, sizeof(buf))))
+        process_inputs(get_u32(buf));
+
+    return ok;
+}
+
+static void i2c_get_inputs (void *data)
+{
+    read_queued = false; // Cleared before the read so that an IRQ arriving during the read queues another pass.
+
+    flexgpio_read_inputs();
+}
+
+// Queue an input read unless one is already pending, coalescing bursts of IRQs into a single read.
+ISR_CODE static void ISR_FUNC(queue_inputs_read)(void)
+{
+    if(!read_queued)
+        read_queued = task_add_immediate(i2c_get_inputs, NULL);
+}
+
 ISR_CODE static void ISR_FUNC(flexgpio_response)(uint8_t port, bool state)
 {
-    task_add_immediate(i2c_get_inputs, NULL);
+    queue_inputs_read();
 }
 
 static void get_aux_out_max (xbar_t *pin, void *fn)
@@ -410,7 +452,7 @@ static void get_aux_in_max (xbar_t *pin, void *fn)
         *(pin_function_t *)fn = max(*(pin_function_t *)fn, pin->function + 1);
 }
 
-static void flexgpio_config (void *data)
+static bool send_config (void)
 {
     uint8_t cmd[8];
     //OUTPUT VALUES
@@ -426,12 +468,49 @@ static void flexgpio_config (void *data)
     cmd[7] = (probe_irq_mask >> 8) & 0xFF;  // Most significant byte
 
     // send configuration info
-    if(!i2c_send(FLEXGPIO_ADDRESS, cmd, 8, true)){
+    if(!i2c_send(FLEXGPIO_ADDRESS, cmd, 8, true)) {
         system_raise_alarm(Alarm_ExpanderException);
+        return false;
     }
 
+    return true;
+}
+
+static void flexgpio_config (void *data)
+{
     // update input states
-    task_add_immediate(i2c_get_inputs, NULL);
+    if(send_config())
+        queue_inputs_read();
+}
+
+// Send the configuration and wait until the expander reports that it has applied the IRQ masks.
+// The expander echoes the masks it uses in bytes 4 - 7 of the input packet, with probe pins removed from the MCU mask.
+static bool flexgpio_config_sync (void)
+{
+    uint8_t buf[8];
+    uint_fast8_t retries = 3;
+
+    if(!send_config())
+        return false;
+
+    do {
+        if(!read_packet(buf, sizeof(buf)))
+            return false;
+
+        process_inputs(get_u32(buf));
+
+        uint16_t mcu_mask = buf[4] | (buf[5] << 8), probe_mask = buf[6] | (buf[7] << 8);
+
+        if(probe_mask == probe_irq_mask && mcu_mask == (uint16_t)(mcu_irq_mask & ~probe_irq_mask))
+            return true;
+
+        hal.delay_ms(1, NULL);
+
+    } while(--retries);
+
+    system_raise_alarm(Alarm_ExpanderException);
+
+    return false;
 }
 
 static void driverReset (void)
@@ -474,7 +553,7 @@ static void onReportOptions (bool newopt)
     on_report_options(newopt);
 
     if(!newopt)
-        report_plugin("FLEXGPIO", "0.04");
+        report_plugin("FLEXGPIO", "0.05");
 }
 
 void flexgpio_init (void)
