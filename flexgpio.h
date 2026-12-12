@@ -26,6 +26,10 @@
 #ifndef _FLEXGPIO_H_
 #define _FLEXGPIO_H_
 
+#include <stdbool.h>
+
 void flexgpio_init (void);
+bool flexgpio_read_inputs (void);
+void flexgpio_i2c_fast_mode (bool fast); // Optional board hook, see flexgpio.c
 
 #endif
