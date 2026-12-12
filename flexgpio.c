@@ -591,11 +591,9 @@ static bool bl_enter (void)
     if(bl_activate())
         return true;
 
-    // The firmware is running: switch all outputs off, then send 8 bytes of 0xFF to make it reboot into the bootloader.
-    uint8_t magic[8] = {0};
+    // The firmware is running: send 8 bytes of 0xFF to make it switch the outputs off and reboot into the bootloader.
+    uint8_t magic[8];
     uint_fast8_t retries = FLEXGPIO_BL_RETRIES;
-
-    i2c_send(FLEXGPIO_ADDRESS, magic, 4, true);
 
     memset(magic, 0xFF, sizeof(magic));
     i2c_send(FLEXGPIO_ADDRESS, magic, sizeof(magic), true);
