@@ -39,11 +39,6 @@
 #define FLEXGPIO_ADDRESS (0x48)
 #endif
 
-// FLEXGPIO_RAM_LOAD: the expander MCU runs the FlexGPIO bootloader and the FlexGPIO firmware (flexgpio_fw.c)
-// is loaded into its RAM over I2C at startup, and again after an expander reset.
-#ifndef FLEXGPIO_RAM_LOAD
-#define FLEXGPIO_RAM_LOAD 0
-#endif
 
 // Interval for a background read that detects an expander reset when no input changes, 0 to disable.
 #ifndef FLEXGPIO_HEALTH_CHECK_MS
@@ -555,8 +550,8 @@ static bool flexgpio_config_sync (void)
     return false;
 }
 
-#if FLEXGPIO_RAM_LOAD
-
+// The expander MCU runs the FlexGPIO bootloader, the FlexGPIO firmware (flexgpio_fw.c) is loaded into its RAM
+// over I2C at startup, and again after an expander reset.
 // Loader for the FlexGPIO bootloader (picoboot3 based), which answers at the same I2C address as the firmware.
 // Every expander reset (power-on, brownout, watchdog) ends in the bootloader, with the expander outputs floating,
 // until the firmware is loaded again.
@@ -696,21 +691,14 @@ static bool flexgpio_load (void)
     return ok;
 }
 
-#endif // FLEXGPIO_RAM_LOAD
 
 // Run after a soft reset when the expander has been reset or stopped responding:
-// reload the firmware if applicable and restore outputs and IRQ masks.
+// reload the firmware and restore outputs and IRQ masks.
 static void flexgpio_recover (void *data)
 {
-    bool ok = true;
-
     expander.lost = false;
 
-#if FLEXGPIO_RAM_LOAD
-    ok = flexgpio_load();
-#endif
-
-    if(!(ok && flexgpio_config_sync())) {
+    if(!(flexgpio_load() && flexgpio_config_sync())) {
         expander.lost = true;
         // Raise the alarm again so that it blocks until the next reset, the soft reset has unlocked it.
         if(sys.alarm == Alarm_ExpanderException)
@@ -808,20 +796,14 @@ void flexgpio_init (void)
 
     #endif // FLEXGPIO_IRQ_PIN
 
-    bool ok = i2c_start().ok;
+    if(i2c_start().ok) {
 
-#if FLEXGPIO_RAM_LOAD
-    if(ok && !flexgpio_load()) {
-        if((ok = i2c_probe(FLEXGPIO_ADDRESS)))
-            task_run_on_startup(report_warning, "FlexGPIO: bootloader not found, using resident expander firmware!");
-        else {
+        // On failure the ports are still added, the load is retried by the soft reset that clears the alarm.
+        if(!flexgpio_load()) {
+            expander.lost = true;
             task_run_on_startup(report_warning, "FlexGPIO: failed to load expander firmware!");
             task_run_on_startup(task_raise_alarm, (void *)Alarm_ExpanderException);
         }
-    }
-#endif
-
-    if(ok && i2c_probe(FLEXGPIO_ADDRESS)) {
 
         driver_reset = hal.driver_reset;
         hal.driver_reset = driverReset;

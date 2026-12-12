@@ -12,7 +12,7 @@
 
 #include "driver.h"
 
-#if FLEXGPIO_ENABLE == 1 && FLEXGPIO_RAM_LOAD
+#if FLEXGPIO_ENABLE == 1
 
 #ifndef FLEXGPIO_FW_BIN
 #define FLEXGPIO_FW_BIN "firmware/FlexGPIO_ram_FlexGPIO_prerelease_0530-1-gb8b9ef8.bin"
