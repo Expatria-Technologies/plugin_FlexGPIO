@@ -592,7 +592,6 @@ static bool bl_enter (void)
         return true;
 
     // The firmware is running: switch all outputs off, then send 8 bytes of 0xFF to make it reboot into the bootloader.
-    // Note: the firmware applies the 0xFF bytes to the outputs as they arrive, so outputs are briefly on until it reboots.
     uint8_t magic[8] = {0};
     uint_fast8_t retries = FLEXGPIO_BL_RETRIES;
 

@@ -15,7 +15,7 @@
 #if FLEXGPIO_ENABLE == 1
 
 #ifndef FLEXGPIO_FW_BIN
-#define FLEXGPIO_FW_BIN "firmware/FlexGPIO_ram_FlexGPIO_prerelease_0530-1-gb8b9ef8.bin"
+#define FLEXGPIO_FW_BIN "firmware/FlexGPIO_ram_FlexGPIO_prerelease_0530-2-gb7ad1b4.bin"
 #endif
 
 // The assembler resolves the path via the include path, which has the plugin directory.
