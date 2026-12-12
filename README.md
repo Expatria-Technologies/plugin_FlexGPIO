@@ -45,10 +45,10 @@ All expander pins appear in grblHAL's IO port system exactly like native GPIO, m
 | 5 | AUXOUT_5 | 18 | 5 V |
 | 6 | AUXOUT_6 | 17 | 5 V |
 | 7 | AUXOUT_7 | 16 | 5 V |
-| 8 | SPINDLE_EN | 11 | — |
-| 9 | SPINDLE_DIR | 12 | — |
-| 10 | MIST | 13 | — |
-| 11 | COOLANT | 14 | — |
+| 8 | SPINDLE_EN | 11 | 24 V |
+| 9 | SPINDLE_DIR | 12 | 24 V |
+| 10 | MIST | 13 | 24 V |
+| 11 | COOLANT | 14 | 24 V |
 | 12 | DISABLE_X_N | 29 | — |
 | 13 | DISABLE_Y_N | 28 | — |
 | 14 | DISABLE_Z_N | 27 | — |
