@@ -30,5 +30,6 @@
 
 void flexgpio_init (void);
 bool flexgpio_read_inputs (void);
+void flexgpio_i2c_fast_mode (bool fast); // Optional board hook, see flexgpio.c
 
 #endif
