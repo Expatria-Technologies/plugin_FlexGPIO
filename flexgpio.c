@@ -135,6 +135,27 @@ static void expander_lost (void)
 static void flexgpio_config (void *data);
 static bool flexgpio_config_sync (void);
 
+static volatile bool out_write_queued = false;
+
+// Send the current output state to the expander. Foreground context only.
+static void write_outputs (void *data)
+{
+    out_write_queued = false;
+
+    uint32_t out = last_out;
+    uint8_t cmd[4];
+
+    // Split 32-bit mask into individual bytes
+    cmd[0] = out & 0xFF;         // Least significant byte
+    cmd[1] = (out >> 8) & 0xFF;  // Second byte
+    cmd[2] = (out >> 16) & 0xFF; // Third byte
+    cmd[3] = (out >> 24) & 0xFF; // Most significant byte
+
+    // While the expander is lost or being reloaded the new state is sent with the configuration on recovery.
+    if(!(expander.lost || expander.busy) && !i2c_send(FLEXGPIO_ADDRESS, cmd, 4, true))
+        expander_lost();
+}
+
 static void digital_out_ll (xbar_t *output, float value)
 {
 
@@ -150,18 +171,13 @@ static void digital_out_ll (xbar_t *output, float value)
 
     if(last_out != *(uint32_t *)output->port) {
         last_out = *(uint32_t *)output->port;
-
-        uint8_t cmd[4];
-
-        // Split 32-bit mask into individual bytes
-        cmd[0] = last_out & 0xFF;         // Least significant byte
-        cmd[1] = (last_out >> 8) & 0xFF;  // Second byte
-        cmd[2] = (last_out >> 16) & 0xFF; // Third byte
-        cmd[3] = (last_out >> 24) & 0xFF; // Most significant byte
-
-        // While the expander is lost or being reloaded the new state is sent with the configuration on recovery.
-        if(!(expander.lost || expander.busy) && !i2c_send(FLEXGPIO_ADDRESS, cmd, 4, true))
-            expander_lost();
+        // No I2C traffic from interrupt context (e.g. stepper enables switched from the stepper
+        // interrupt): it could land in the middle of a foreground transfer on the same bus.
+        // Queue the write instead, it sends the latest state when it runs.
+        if(__get_current_exception() == 0)
+            write_outputs(NULL);
+        else if(!out_write_queued)
+            out_write_queued = task_add_immediate(write_outputs, NULL);
     }
 }
 
