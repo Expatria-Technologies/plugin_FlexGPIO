@@ -5,6 +5,9 @@ A [grblHAL](https://github.com/grblHAL) plugin that integrates the FlexiGPIO RP2
 An example implementation that currently runs on the FlexiHAL2350 board can be found here:  
 https://github.com/Expatria-Technologies/FlexGPIO
 
+Note, this requires the FlexGPIO MCU to be flashed with the I2C bootloader:  
+https://github.com/Expatria-Technologies/FlexGPIO_Bootloader
+
 ---
 
 ## Overview
