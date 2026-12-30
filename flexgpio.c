@@ -220,11 +220,10 @@ static bool digital_in_cfg (xbar_t *input, gpio_in_config_t *config, bool persis
         if(!xbar_is_probe_in(input->function) && !xbar_is_motor_fault_in(input->function))
             aux_in[input->id].mode.inverted = config->inverted;
 
-        if(xbar_is_probe_in(input->function)){
-            mcu_irq_mask &= ~(1 << input->pin); // Clear MCU IRQ bit
-            task_add_immediate(flexgpio_config, NULL);
-        }
-        
+        // Probe pins are kept in the MCU IRQ mask: the expander removes the routed probe pin from it (see masks_match()),
+        // so a change on a probe pin that is not routed to the probe line triggers an input read that updates its
+        // cached state, while the routed one, read on the probe line, causes no I2C traffic during probing.
+
         if(persistent)
             ioport_save_input_settings(input, config);
     }
